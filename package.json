@@ -1,0 +1,27 @@
+{
+  "name": "pi-xh-quota",
+  "version": "1.0.0",
+  "description": "Subscription usage (5h / weekly / monthly) for Claude, ChatGPT, Copilot, Google AI Ultra, Kimi and GLM, written to a JSON snapshot.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XRH66/pi-xh-quota.git"
+  },
+  "homepage": "https://github.com/XRH66/pi-xh-quota#readme",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "test": "node --test index.claude.test.ts"
+  }
+}

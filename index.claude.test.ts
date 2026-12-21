@@ -1,0 +1,353 @@
+// xh-quota：各服务解析、单服务查询、快照合并与扩展接线。运行：node --test index.claude.test.ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  codexAccountId,
+  parseAnthropicUsage,
+  parseCodexUsage,
+  parseCopilotUsage,
+  parseGoogleAiUltraUsage,
+  parseKimiUsage,
+  parseZaiUsage,
+  PROVIDERS,
+  toMs,
+  ANTHROPIC_USAGE_URL,
+  CODEX_USAGE_URL,
+  COPILOT_USAGE_URL,
+  KIMI_USAGE_URL,
+  type StoredCredentialInfo,
+} from "./providers.ts";
+import {
+  collectOne,
+  createXhQuota,
+  readSnapshot,
+  readStoredCredentialInfo,
+  refreshSnapshot,
+  resetXhQuotaScheduler,
+  snapshotPaths,
+  toRequestAuth,
+  waitXhQuotaIdle,
+  START_DELAY_MS,
+  type CollectDeps,
+} from "./index.ts";
+
+const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+const SECRET = "sk-ant-oat-SECRET-never-in-output-42";
+const spec = (id: string) => PROVIDERS.find((p) => p.id === id)!;
+
+function jwt(claims: Record<string, unknown>): string {
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  return b64({ alg: "none" }) + "." + b64(claims) + ".sig";
+}
+
+// --- 解析 --------------------------------------------------------------------
+
+test("toMs：ISO、秒、毫秒、坏值", () => {
+  assert.equal(toMs("2026-12-20T15:00:00Z"), Date.parse("2026-12-20T15:00:00Z"));
+  assert.equal(toMs(1797800000), 1797800000000);
+  assert.equal(toMs("1797800000"), 1797800000000);
+  assert.equal(toMs(1797800000123), 1797800000123);
+  assert.equal(toMs("不是时间"), null);
+  assert.equal(toMs(0), null);
+  assert.equal(toMs(null), null);
+});
+
+test("Claude：5 小时、7 天两档；Max 的 Opus / Sonnet 周额度带自己的名称；用满标已用完", () => {
+  const parsed = parseAnthropicUsage({
+    five_hour: { utilization: 37.5, resets_at: "2026-12-20T15:00:00Z" },
+    seven_day: { utilization: 100, resets_at: "2026-12-24T00:00:00Z" },
+    seven_day_opus: { utilization: "12", resets_at: null },
+    seven_day_sonnet: null,
+    extra_usage: { is_enabled: false },
+  });
+  assert.deepEqual(parsed?.windows, [
+    { id: "rolling", percent: 37.5, resetsAt: Date.parse("2026-12-20T15:00:00Z"), limited: false },
+    { id: "weekly", percent: 100, resetsAt: Date.parse("2026-12-24T00:00:00Z"), limited: true },
+    { id: "weekly-opus", percent: 12, resetsAt: null, limited: false, label: "本周 Opus", short: "Opus" },
+  ]);
+  assert.equal(parseAnthropicUsage({ five_hour: null, seven_day: {} }), null);
+  assert.equal(parseAnthropicUsage("x"), null);
+});
+
+test("ChatGPT：按窗口时长认档，不按先后；reset_at 是秒；只有 reset_after 时按现在推算", () => {
+  const parsed = parseCodexUsage({
+    plan_type: "plus",
+    rate_limit: {
+      primary_window: { used_percent: 70, limit_window_seconds: 604800, reset_at: 1798000000 },
+      secondary_window: { used_percent: 40, limit_window_seconds: 18000, reset_after_seconds: 3600 },
+    },
+  }, NOW);
+  assert.equal(parsed?.plan, "Plus");
+  assert.deepEqual(parsed?.windows, [
+    { id: "rolling", percent: 40, resetsAt: NOW + 3_600_000, limited: false },
+    { id: "weekly", percent: 70, resetsAt: 1798000000000, limited: false },
+  ]);
+});
+
+test("ChatGPT：只有一档周额度时不编造 5 小时；非 5 小时的短窗口写出实际时长；触限但没到 100% 时标最满的一档", () => {
+  const weeklyOnly = parseCodexUsage({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 604800 } } }, NOW);
+  assert.deepEqual(weeklyOnly?.windows.map((w) => w.id), ["weekly"]);
+  const odd = parseCodexUsage({ rate_limit: { limit_reached: true, primary_window: { used_percent: 96, limit_window_seconds: 10800 }, secondary_window: { used_percent: 50, limit_window_seconds: 604800 } } }, NOW);
+  assert.equal(odd?.windows[0].label, "3 小时");
+  assert.equal(odd?.windows[0].limited, true);
+  assert.equal(odd?.windows[1].limited, false);
+  assert.equal(parseCodexUsage({ rate_limit: {} }, NOW), null);
+});
+
+test("ChatGPT 账号号：请求头优先，其次令牌里的声明，最后 Pi 存的 accountId", () => {
+  const token = jwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-jwt" } });
+  assert.equal(codexAccountId(token, { type: "oauth", accountId: "acct-stored" }, { token, headers: { "ChatGPT-Account-Id": "acct-header" } }), "acct-header");
+  assert.equal(codexAccountId(token, { type: "oauth", accountId: "acct-stored" }, { token }), "acct-jwt");
+  assert.equal(codexAccountId("not-a-jwt", { type: "oauth", accountId: "acct-stored" }, undefined), "acct-stored");
+  assert.equal(codexAccountId("not-a-jwt", { type: "oauth" }, undefined), undefined);
+});
+
+test("Copilot：高级请求按 entitlement / remaining 算；只有 percent_remaining 时也能算；全部不限量时给说明", () => {
+  const parsed = parseCopilotUsage({
+    copilot_plan: "individual_pro",
+    quota_reset_date_utc: "2027-01-01T00:00:00Z",
+    quota_snapshots: {
+      premium_interactions: { entitlement: 300, remaining: 75, unlimited: false },
+      chat: { unlimited: true },
+      completions: { percent_remaining: 90, unlimited: false },
+    },
+  });
+  assert.equal(parsed?.plan, "Individual pro");
+  assert.deepEqual(parsed?.windows.map((w) => [w.id, w.percent, w.label]), [["monthly", 75, "本月高级请求"], ["monthly-completions", 10, "本月补全"]]);
+  assert.equal(parsed?.windows[0].resetsAt, Date.parse("2027-01-01T00:00:00Z"));
+  const unlimited = parseCopilotUsage({ quota_snapshots: { premium_interactions: { unlimited: true }, chat: { unlimited: true } } });
+  assert.deepEqual(unlimited, { windows: [], plan: undefined, note: "额度不限" });
+  assert.equal(parseCopilotUsage({}), null);
+});
+
+test("Google AI Ultra：剩余 62.5% 记为已用 37.5%；返回 {} 时不编造数字", () => {
+  const parsed = parseGoogleAiUltraUsage({ remainingPercentage: 62.5, resetTime: "2027-01-05T00:00:00Z", modelUsages: [{ modelId: "gemini-3-pro", usedPercentage: 80 }] });
+  assert.deepEqual(parsed?.windows, [{ id: "monthly", percent: 37.5, resetsAt: Date.parse("2027-01-05T00:00:00Z"), limited: false }]);
+  assert.deepEqual(parseGoogleAiUltraUsage({}), { windows: [], note: "暂无用量数据" });
+});
+
+test("Kimi：数字是字符串；300 分钟的子窗口是 5 小时；顶层 usage 是每周", () => {
+  const parsed = parseKimiUsage({
+    usage: { limit: "100", used: "25", remaining: "75", resetTime: "2026-12-27T00:00:00Z" },
+    limits: [{ window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: "100", remaining: "40", resetTime: "2026-12-20T14:00:00Z" } }, { window: { duration: 0, timeUnit: "TIME_UNIT_HOUR" }, detail: { limit: "1", used: "1" } }],
+  });
+  assert.deepEqual(parsed?.windows.map((w) => [w.id, w.percent]), [["rolling", 60], ["weekly", 25]]);
+  assert.equal(parseKimiUsage({ usage: { limit: "0", used: "1" } }), null);
+});
+
+test("GLM：TOKENS_LIMIT 顺序不定，按重置时间先后认 5 小时和每周；其他类型忽略", () => {
+  const parsed = parseZaiUsage({
+    data: {
+      level: "pro",
+      limits: [
+        { type: "TOKENS_LIMIT", percentage: 30, nextResetTime: NOW + 6 * 86_400_000 },
+        { type: "TIME_LIMIT", percentage: 99 },
+        { type: "TOKENS_LIMIT", percentage: 80, nextResetTime: NOW + 2 * 3_600_000 },
+      ],
+    },
+  });
+  assert.equal(parsed?.plan, "Pro");
+  assert.deepEqual(parsed?.windows.map((w) => [w.id, w.percent]), [["rolling", 80], ["weekly", 30]]);
+  assert.equal(parseZaiUsage({ data: { limits: [] } }), null);
+});
+
+// --- 单服务查询 -------------------------------------------------------------
+
+function deps(over: Partial<CollectDeps> & { creds?: Record<string, StoredCredentialInfo> } = {}): CollectDeps & { calls: { url: string; headers: Record<string, string> }[]; authCalls: string[] } {
+  const calls: { url: string; headers: Record<string, string> }[] = [];
+  const authCalls: string[] = [];
+  const creds = over.creds ?? {};
+  return {
+    calls,
+    authCalls,
+    readCredential: (id) => creds[id],
+    getRequestAuth: over.getRequestAuth ?? (async (id) => { authCalls.push(id); return { token: SECRET }; }),
+    fetchJson: async (url, headers) => { calls.push({ url, headers }); return over.fetchJson ? over.fetchJson(url, headers) : { status: 200, body: { five_hour: { utilization: 10, resets_at: "2026-12-20T15:00:00Z" } } }; },
+    now: () => NOW,
+    providers: over.providers,
+  };
+}
+
+test("没登录不查；订阅类服务用的是按量 API Key 时也不查", async () => {
+  const d = deps({ creds: { anthropic: { type: "api_key" } } });
+  assert.equal(await collectOne(spec("anthropic"), d), null);
+  assert.equal(await collectOne(spec("openai-codex"), d), null);
+  assert.equal(d.calls.length, 0);
+});
+
+test("Claude 订阅：经 Pi 取令牌，只发往官方地址，结果里没有令牌", async () => {
+  const d = deps({ creds: { anthropic: { type: "oauth" } } });
+  const result = await collectOne(spec("anthropic"), d);
+  assert.deepEqual(d.authCalls, ["anthropic"]);
+  assert.equal(d.calls[0].url, ANTHROPIC_USAGE_URL);
+  assert.equal(d.calls[0].headers.Authorization, "Bearer " + SECRET);
+  assert.equal(result?.ok, true);
+  assert.ok(!JSON.stringify(result).includes(SECRET));
+});
+
+test("Copilot 用 Pi 存的 GitHub 原始令牌，不走请求时凭据（不会触发刷新）", async () => {
+  const d = deps({ creds: { "github-copilot": { type: "oauth", refresh: "gho_GITHUB_TOKEN" } }, fetchJson: async () => ({ status: 200, body: { quota_snapshots: { premium_interactions: { entitlement: 300, remaining: 300 } } } }) });
+  const result = await collectOne(spec("github-copilot"), d);
+  assert.equal(d.authCalls.length, 0);
+  assert.equal(d.calls[0].url, COPILOT_USAGE_URL);
+  assert.equal(d.calls[0].headers.Authorization, "token gho_GITHUB_TOKEN");
+  assert.equal(result?.ok, true);
+  assert.ok(!JSON.stringify(result).includes("gho_GITHUB_TOKEN"));
+});
+
+test("ChatGPT 没有账号号时不发请求，提示重新登录", async () => {
+  const d = deps({ creds: { "openai-codex": { type: "oauth" } }, getRequestAuth: async () => ({ token: "not-a-jwt" }) });
+  const result = await collectOne(spec("openai-codex"), d);
+  assert.deepEqual(result, { ok: false, fetchedAt: NOW, error: "登录信息不完整，请重新登录", blocked: true });
+  assert.equal(d.calls.length, 0);
+  const ok = deps({ creds: { "openai-codex": { type: "oauth", accountId: "acct-1" } }, getRequestAuth: async () => ({ token: "not-a-jwt" }), fetchJson: async () => ({ status: 200, body: { rate_limit: { primary_window: { used_percent: 5, limit_window_seconds: 18000 } } } }) });
+  await collectOne(spec("openai-codex"), ok);
+  assert.equal(ok.calls[0].url, CODEX_USAGE_URL);
+  assert.equal(ok.calls[0].headers["ChatGPT-Account-Id"], "acct-1");
+});
+
+test("反向：401 标停用；500 / 网络异常 / Pi 取凭据出错不标停用；接口原文不外传", async () => {
+  const cases: [Partial<CollectDeps>, string, boolean][] = [
+    [{ fetchJson: async () => ({ status: 401, body: { error: SECRET } }) }, "登录已失效，请在设置里重新登录", true],
+    [{ fetchJson: async () => ({ status: 503, body: null }) }, "Claude 服务暂时不可用", false],
+    [{ fetchJson: async () => { throw new Error("ECONNRESET " + SECRET); } }, "查询失败，请检查网络", false],
+    [{ getRequestAuth: async () => { throw new Error("refresh failed " + SECRET); } }, "暂时取不到登录凭据，请稍后再试或重新登录", false],
+    [{ getRequestAuth: async () => undefined }, "登录已失效，请在设置里重新登录", true],
+    [{ fetchJson: async () => ({ status: 200, body: { hello: SECRET } }) }, "返回格式无法识别", false],
+  ];
+  for (const [over, error, blocked] of cases) {
+    const result = await collectOne(spec("anthropic"), deps({ ...over, creds: { anthropic: { type: "oauth" } } }));
+    assert.equal(result?.ok, false, error);
+    if (result?.ok === false) {
+      assert.equal(result.error, error);
+      assert.equal(result.blocked, blocked);
+    }
+    assert.ok(!JSON.stringify(result).includes(SECRET));
+  }
+});
+
+test("按量 Key（Kimi）查不到套餐用量时不进快照，界面继续按本机估算", async () => {
+  for (const reply of [{ status: 401, body: null }, { status: 404, body: null }, { status: 200, body: { nothing: true } }]) {
+    const d = deps({ creds: { "kimi-coding": { type: "api_key" } }, fetchJson: async () => reply });
+    assert.equal(await collectOne(spec("kimi-coding"), d), null);
+    assert.equal(d.calls[0].url, KIMI_USAGE_URL);
+  }
+});
+
+test("toRequestAuth：apiKey 优先；没有时从 Authorization: Bearer 头里取", () => {
+  assert.deepEqual(toRequestAuth({ auth: { apiKey: " k1 ", headers: { "X-A": "1" } } }), { token: "k1", headers: { "X-A": "1" } });
+  assert.deepEqual(toRequestAuth({ auth: { headers: { authorization: "Bearer k2" } } }), { token: "k2", headers: { authorization: "Bearer k2" } });
+  assert.equal(toRequestAuth({ auth: {} }), undefined);
+  assert.equal(toRequestAuth(undefined), undefined);
+});
+
+// --- 快照 ---------------------------------------------------------------------
+
+function tmpRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "xh-quota-test-"));
+}
+
+test("快照：只写已登录的服务；新鲜的沿用不重查；退出登录的删掉；不认识的条目保留；文件里没有令牌", async () => {
+  const root = tmpRoot();
+  const file = snapshotPaths(root).snapshot;
+  try {
+    const creds: Record<string, StoredCredentialInfo> = { anthropic: { type: "oauth" } };
+    const d = deps({ creds });
+    const first = await refreshSnapshot(file, d, 60_000);
+    assert.deepEqual(Object.keys(first.providers), ["anthropic"]);
+    assert.equal(d.calls.length, 1);
+    assert.ok(!fs.readFileSync(file, "utf8").includes(SECRET));
+
+    // 别的进程写进来一个本扩展不认识的条目：保留。
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    raw.providers["future-thing"] = { ok: true, fetchedAt: NOW, windows: [] };
+    fs.writeFileSync(file, JSON.stringify(raw));
+
+    await refreshSnapshot(file, d, 60_000);
+    assert.equal(d.calls.length, 1, "60 秒内不重查");
+    assert.ok(readSnapshot(file).providers["future-thing"]);
+
+    delete creds.anthropic;
+    const after = await refreshSnapshot(file, d, 60_000);
+    assert.equal(after.providers.anthropic, undefined, "退出登录后立刻删掉");
+    assert.equal(d.calls.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("快照反向：文件损坏或版本不对都当空快照", () => {
+  const root = tmpRoot();
+  const file = snapshotPaths(root).snapshot;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "{坏");
+    assert.deepEqual(readSnapshot(file), { version: 1, updatedAt: 0, providers: {} });
+    fs.writeFileSync(file, JSON.stringify({ version: 2, providers: { a: {} } }));
+    assert.deepEqual(readSnapshot(file).providers, {});
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- 扩展接线 -----------------------------------------------------------------
+
+test("接线：会话启动后延时查询一轮，凭据经模型注册表取；关掉的会话的注册表不再使用", async (t) => {
+  resetXhQuotaScheduler();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const root = tmpRoot();
+  const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers[name] = fn; } };
+  const authCalls: string[] = [];
+  const registry = { getProviderAuth: async (id: string) => { authCalls.push(id); return { auth: { apiKey: SECRET } }; } };
+  try {
+    createXhQuota(pi as never, {
+      piAgentRoot: root,
+      readCredential: (id) => (id === "anthropic" ? { type: "oauth" } : undefined),
+      fetchJson: async () => ({ status: 200, body: { five_hour: { utilization: 42, resets_at: "2026-12-20T15:00:00Z" } } }),
+      now: () => NOW,
+    });
+    await handlers.session_start({}, { modelRegistry: registry });
+    t.mock.timers.tick(START_DELAY_MS);
+    await waitXhQuotaIdle();
+    const snap = readSnapshot(snapshotPaths(root).snapshot);
+    assert.equal(snap.providers.anthropic?.ok, true);
+    assert.deepEqual(authCalls, ["anthropic"]);
+
+    await handlers.session_shutdown({}, { modelRegistry: registry });
+    fs.rmSync(snapshotPaths(root).snapshot);
+    await handlers.agent_end({}, { modelRegistry: { getProviderAuth: async () => ({ auth: { apiKey: "other" } }) } });
+    t.mock.timers.tick(5_000);
+    await waitXhQuotaIdle();
+    assert.equal(readSnapshot(snapshotPaths(root).snapshot).providers.anthropic?.ok, true, "别的会话触发时换成它的注册表");
+  } finally {
+    resetXhQuotaScheduler();
+    t.mock.timers.reset();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("读 Pi 存的凭据：只取 type / refresh / accountId，不取 access 与 key；文件坏或缺项返回 undefined", () => {
+  const root = tmpRoot();
+  const authPath = path.join(root, "auth.json");
+  try {
+    fs.writeFileSync(authPath, JSON.stringify({
+      "github-copilot": { type: "oauth", refresh: "gho_x", access: "tid_SECRET", expires: 1 },
+      "openai-codex": { type: "oauth", access: "SECRET", accountId: "acct-9" },
+      deepseek: { type: "api_key", key: "sk-SECRET" },
+      broken: { refresh: "x" },
+    }));
+    assert.deepEqual(readStoredCredentialInfo(authPath, "github-copilot"), { type: "oauth", refresh: "gho_x" });
+    assert.deepEqual(readStoredCredentialInfo(authPath, "openai-codex"), { type: "oauth", accountId: "acct-9" });
+    assert.deepEqual(readStoredCredentialInfo(authPath, "deepseek"), { type: "api_key" });
+    assert.equal(readStoredCredentialInfo(authPath, "broken"), undefined);
+    assert.equal(readStoredCredentialInfo(authPath, "missing"), undefined);
+    fs.writeFileSync(authPath, "{坏");
+    assert.equal(readStoredCredentialInfo(authPath, "deepseek"), undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
