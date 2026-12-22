@@ -6,6 +6,7 @@
 // - 凭据一律经 Pi 取：请求时凭据用 ctx.modelRegistry.getProviderAuth()（过期时由 Pi 自己带锁刷新），
 //   凭据类型用 readStoredCredential() 看（不触发刷新）。本扩展从不自己刷新令牌，也不写 auth.json。
 // - 结果里只有百分比、重置时间、套餐名和中文错误原因；密钥、接口原文都不落盘。
+// - 查询临时失败（限流、断网等）时保留上次查到的用量和时间，另记 stale；登录失效这类（blocked）照常改记错误。
 // - 触发：会话启动后、每轮回复结束后（同一服务 2 分钟内不重复）、每 10 分钟；
 //   网关收到“刷新”时写 xh-quota/refresh-request.json，本扩展看到后立即重查（同一服务 15 秒内不重复）。
 // - 一个进程里不管开了几个会话，只有一份定时器和监视器。
@@ -14,7 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { PROVIDERS, usageErrorInfo, type ProviderResult, type ProviderSpec, type RequestAuth, type StoredCredentialInfo } from "./providers.ts";
+import { PROVIDERS, rec, usageErrorInfo, type ProviderResult, type ProviderSpec, type RequestAuth, type StoredCredentialInfo } from "./providers.ts";
 
 export const SNAPSHOT_DIR = "xh-quota";
 export const SNAPSHOT_FILE = "usage.json";
@@ -41,10 +42,6 @@ export interface CollectDeps {
   fetchJson(url: string, headers: Record<string, string>): Promise<{ status: number; body: unknown }>;
   now(): number;
   providers?: ProviderSpec[];
-}
-
-function rec(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 export function snapshotPaths(piAgentRoot: string): { dir: string; snapshot: string; request: string } {
@@ -86,17 +83,20 @@ export function writeSnapshotAtomic(file: string, snapshot: UsageSnapshot): bool
  * 与 Pi 的 readStoredCredential 一样只读文件、不触发刷新；其余字段（access、key 等）不取。
  */
 export function readStoredCredentialInfo(authPath: string, providerId: string): StoredCredentialInfo | undefined {
+  let text: string;
   try {
-    const cred = rec(rec(JSON.parse(fs.readFileSync(authPath, "utf8")))?.[providerId]);
-    if (!cred || typeof cred.type !== "string") return undefined;
-    return {
-      type: cred.type,
-      ...(typeof cred.refresh === "string" ? { refresh: cred.refresh } : {}),
-      ...(typeof cred.accountId === "string" ? { accountId: cred.accountId } : {}),
-    };
-  } catch {
-    return undefined;
+    text = fs.readFileSync(authPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+    throw err;
   }
+  const cred = rec(rec(JSON.parse(text))?.[providerId]);
+  if (!cred || typeof cred.type !== "string") return undefined;
+  return {
+    type: cred.type,
+    ...(typeof cred.refresh === "string" ? { refresh: cred.refresh } : {}),
+    ...(typeof cred.accountId === "string" ? { accountId: cred.accountId } : {}),
+  };
 }
 
 /** 把 Pi 的请求时凭据收成 token + 附加请求头；令牌可能放在 Authorization 头里。 */
@@ -110,13 +110,16 @@ export function toRequestAuth(result: unknown): RequestAuth | undefined {
   return token === undefined ? undefined : { token, headers };
 }
 
+const CREDENTIAL_UNREADABLE = "暂时读不到登录信息，请稍后再试";
+
 /** 一个服务：有凭据才查；返回 null 表示这个服务不该出现在快照里（没登录、不是订阅）。 */
 export async function collectOne(spec: ProviderSpec, deps: CollectDeps): Promise<ProviderResult | null> {
   let stored: StoredCredentialInfo | undefined;
   try {
     stored = await deps.readCredential(spec.id);
   } catch {
-    stored = undefined;
+    // 读不出来（文件正在写）不等于退出登录。
+    return { ok: false, fetchedAt: deps.now(), error: CREDENTIAL_UNREADABLE, blocked: false };
   }
   if (stored === undefined) return null;
   if (spec.oauthOnly && stored.type !== "oauth") return null;
@@ -168,13 +171,15 @@ export async function refreshSnapshot(file: string, deps: CollectDeps, minAgeMs:
   const results = await Promise.all(
     specs.map(async (spec) => {
       const old = before.providers[spec.id];
-      if (old !== undefined && typeof old.fetchedAt === "number" && now - old.fetchedAt < minAgeMs && now >= old.fetchedAt) {
+      // 按最近一次尝试算间隔，失败后保留的旧结果不会让每次触发都重查。
+      const triedAt = old?.ok === true ? (old.stale?.at ?? old.fetchedAt) : old?.fetchedAt;
+      if (old !== undefined && typeof triedAt === "number" && now - triedAt < minAgeMs && now >= triedAt) {
         // 还新鲜，但要确认仍然登录着（退出登录后立刻从界面上消失）。
         let stored: StoredCredentialInfo | undefined;
         try {
           stored = await deps.readCredential(spec.id);
         } catch {
-          stored = undefined;
+          return [spec.id, old] as const;
         }
         return [spec.id, stored === undefined ? null : old] as const;
       }
@@ -185,7 +190,13 @@ export async function refreshSnapshot(file: string, deps: CollectDeps, minAgeMs:
   const latest = readSnapshot(file);
   const providers: Record<string, ProviderResult> = {};
   for (const [id, value] of Object.entries(latest.providers)) if (!specs.some((s) => s.id === id)) providers[id] = value;
-  for (const [id, result] of results) if (result !== null) providers[id] = result;
+  for (const [id, result] of results) {
+    if (result === null) continue;
+    const last = latest.providers[id];
+    // 连有没有登录都不知道，原来也没有记录，就不凭空加一条。
+    if (last === undefined && result.ok === false && result.error === CREDENTIAL_UNREADABLE) continue;
+    providers[id] = result.ok === false && result.blocked !== true && last?.ok === true ? { ...last, stale: { at: result.fetchedAt, error: result.error } } : result;
+  }
   const next: UsageSnapshot = { version: 1, updatedAt: deps.now(), providers };
   writeSnapshotAtomic(file, next);
   return next;
@@ -206,10 +217,13 @@ async function defaultFetchJson(url: string, headers: Record<string, string>): P
 // 扩展接线：一个进程一份调度状态。
 
 interface Scheduler {
-  registry: ExtensionContext["modelRegistry"] | null;
+  /** 开着的会话各自的模型注册表，最近用过的排在最后。 */
+  registries: Map<object, ExtensionContext["modelRegistry"]>;
   running: Promise<unknown> | null;
   pendingMinAge: number | null;
   delayTimer: ReturnType<typeof setTimeout> | null;
+  /** delayTimer 到点后按多久以内算新鲜；几次触发合并时取最短的。 */
+  delayMinAge: number;
   interval: ReturnType<typeof setInterval> | null;
   watcher: fs.FSWatcher | null;
   lastRequestMtime: number;
@@ -225,15 +239,18 @@ function unref(handle: { unref?: () => unknown } | null): void {
   }
 }
 
+function stopBackground(state: Scheduler): void {
+  if (state.delayTimer !== null) clearTimeout(state.delayTimer);
+  if (state.interval !== null) clearInterval(state.interval);
+  state.watcher?.close();
+  state.delayTimer = state.interval = state.watcher = state.pendingMinAge = null;
+}
+
 /** 测试用：停掉本进程的定时器与监视器并清空调度状态。 */
 export function resetXhQuotaScheduler(): void {
   const g = globalThis as unknown as Record<symbol, Scheduler | undefined>;
   const state = g[SCHEDULER_KEY];
-  if (state) {
-    if (state.delayTimer !== null) clearTimeout(state.delayTimer);
-    if (state.interval !== null) clearInterval(state.interval);
-    state.watcher?.close();
-  }
+  if (state) stopBackground(state);
   g[SCHEDULER_KEY] = undefined;
 }
 
@@ -258,16 +275,22 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
   const authPath = path.join(piAgentRoot, "auth.json");
 
   const g = globalThis as unknown as Record<symbol, Scheduler | undefined>;
-  const state: Scheduler = (g[SCHEDULER_KEY] ??= { registry: null, running: null, pendingMinAge: null, delayTimer: null, interval: null, watcher: null, lastRequestMtime: 0 });
+  const state: Scheduler = (g[SCHEDULER_KEY] ??= { registries: new Map(), running: null, pendingMinAge: null, delayTimer: null, delayMinAge: 0, interval: null, watcher: null, lastRequestMtime: 0 });
 
   async function readCredential(providerId: string): Promise<StoredCredentialInfo | undefined> {
     if (deps.readCredential) return deps.readCredential(providerId);
     return readStoredCredentialInfo(authPath, providerId);
   }
 
+  const session = {};
+  function useRegistry(registry: ExtensionContext["modelRegistry"]): void {
+    state.registries.delete(session);
+    state.registries.set(session, registry);
+  }
+
   function run(minAgeMs: number): void {
-    const registry = state.registry;
-    if (registry === null) return;
+    const registry = [...state.registries.values()].at(-1);
+    if (registry === undefined) return;
     if (state.running !== null) {
       state.pendingMinAge = Math.min(state.pendingMinAge ?? minAgeMs, minAgeMs);
       return;
@@ -279,7 +302,7 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
       now,
     };
     state.running = refreshSnapshot(paths.snapshot, collectDeps, minAgeMs)
-      .catch(() => undefined)
+      .catch((err: unknown) => console.warn("[xh-quota] 用量快照没写成：" + (err instanceof Error ? err.message : String(err))))
       .finally(() => {
         state.running = null;
         const pending = state.pendingMinAge;
@@ -290,9 +313,10 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
 
   function schedule(delayMs: number, minAgeMs: number): void {
     if (state.delayTimer !== null) clearTimeout(state.delayTimer);
+    state.delayMinAge = state.delayTimer === null ? minAgeMs : Math.min(state.delayMinAge, minAgeMs);
     state.delayTimer = setTimeout(() => {
       state.delayTimer = null;
-      run(minAgeMs);
+      run(state.delayMinAge);
     }, delayMs);
     unref(state.delayTimer);
   }
@@ -340,20 +364,22 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    state.registry = ctx.modelRegistry;
+    useRegistry(ctx.modelRegistry);
     if (isNodeTestRunner && deps.piAgentRoot === undefined) return;
     ensureBackground();
     schedule(START_DELAY_MS, AFTER_TURN_MIN_AGE_MS);
   });
 
   pi.on("agent_end", async (_event, ctx) => {
-    state.registry = ctx.modelRegistry;
+    useRegistry(ctx.modelRegistry);
+    if (!isNodeTestRunner || deps.piAgentRoot !== undefined) ensureBackground();
     schedule(AFTER_TURN_DELAY_MS, AFTER_TURN_MIN_AGE_MS);
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
-    // 关掉的会话的模型注册表不再拿来用；同进程里别的会话下次触发时会补上。
-    if (ctx !== undefined && state.registry === ctx.modelRegistry) state.registry = null;
+  pi.on("session_shutdown", async () => {
+    // 关掉的会话的模型注册表不再拿来用，改用还开着的会话的；都关了就停掉定时器和监视器。
+    state.registries.delete(session);
+    if (state.registries.size === 0) stopBackground(state);
   });
 }
 

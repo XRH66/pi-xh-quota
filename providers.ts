@@ -26,7 +26,8 @@ export interface ParsedUsage {
 }
 
 export type ProviderResult =
-  | { ok: true; fetchedAt: number; windows: UsageWindow[]; plan?: string; note?: string }
+  /** stale：最近一次查询失败，这里还是 fetchedAt 时查到的用量；at 是失败的时刻。 */
+  | { ok: true; fetchedAt: number; windows: UsageWindow[]; plan?: string; note?: string; stale?: { at: number; error: string } }
   | { ok: false; fetchedAt: number; error: string; blocked?: boolean };
 
 /** Pi 存的凭据里本扩展会看的字段（不含 access 之外的其他秘密）。 */
@@ -62,7 +63,7 @@ export interface ProviderSpec {
 // ---------------------------------------------------------------------------
 // 通用小工具
 
-function rec(value: unknown): Record<string, unknown> | undefined {
+export function rec(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 

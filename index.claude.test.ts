@@ -18,6 +18,7 @@ import {
   CODEX_USAGE_URL,
   COPILOT_USAGE_URL,
   KIMI_USAGE_URL,
+  usageErrorInfo,
   type StoredCredentialInfo,
 } from "./providers.ts";
 import {
@@ -31,6 +32,7 @@ import {
   toRequestAuth,
   waitXhQuotaIdle,
   START_DELAY_MS,
+  TIMER_INTERVAL_MS,
   type CollectDeps,
 } from "./index.ts";
 
@@ -330,7 +332,7 @@ test("接线：会话启动后延时查询一轮，凭据经模型注册表取�
   }
 });
 
-test("读 Pi 存的凭据：只取 type / refresh / accountId，不取 access 与 key；文件坏或缺项返回 undefined", () => {
+test("读 Pi 存的凭据：只取 type / refresh / accountId，不取 access 与 key；缺项或没有文件返回 undefined，文件读坏抛错", () => {
   const root = tmpRoot();
   const authPath = path.join(root, "auth.json");
   try {
@@ -346,8 +348,154 @@ test("读 Pi 存的凭据：只取 type / refresh / accountId，不取 access �
     assert.equal(readStoredCredentialInfo(authPath, "broken"), undefined);
     assert.equal(readStoredCredentialInfo(authPath, "missing"), undefined);
     fs.writeFileSync(authPath, "{坏");
-    assert.equal(readStoredCredentialInfo(authPath, "deepseek"), undefined);
+    assert.throws(() => readStoredCredentialInfo(authPath, "deepseek"));
+    assert.equal(readStoredCredentialInfo(path.join(root, "none.json"), "deepseek"), undefined);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("查询失败保留上次查到的用量和时间并注明原因；按失败时刻限频；登录失效照常改记错误", async () => {
+  const root = tmpRoot();
+  const file = snapshotPaths(root).snapshot;
+  try {
+    let clock = NOW;
+    let status = 200;
+    let calls = 0;
+    const d = deps({
+      creds: { anthropic: { type: "oauth" } },
+      fetchJson: async () => {
+        calls++;
+        if (status === 0) throw new Error("offline");
+        return { status, body: { five_hour: { utilization: 10, resets_at: "2026-12-20T15:00:00Z" } } };
+      },
+    });
+    d.now = () => clock;
+    const good = (await refreshSnapshot(file, d, 60_000)).providers.anthropic;
+    for (const [code, error] of [[429, "查询太频繁，请稍后再试"], [0, "查询失败，请检查网络"]] as const) {
+      status = code;
+      clock += 120_000;
+      const kept = (await refreshSnapshot(file, d, 60_000)).providers.anthropic;
+      assert.deepEqual(kept, { ...good, stale: { at: clock, error: usageErrorInfo(code || null, "Claude").error } }, error);
+    }
+    const before = calls;
+    clock += 30_000;
+    await refreshSnapshot(file, d, 60_000);
+    assert.equal(calls, before, "刚失败过，不马上重查");
+
+    status = 200;
+    clock += 120_000;
+    assert.deepEqual((await refreshSnapshot(file, d, 60_000)).providers.anthropic, { ...good, fetchedAt: clock });
+
+    status = 401;
+    clock += 120_000;
+    assert.equal((await refreshSnapshot(file, d, 60_000)).providers.anthropic?.ok, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("多个会话只查一份；最近用过的关掉后别的会话照常定时查；全关掉后不留定时器", async (t) => {
+  resetXhQuotaScheduler();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const root = tmpRoot();
+  let clock = NOW;
+  const used: string[] = [];
+  const open = async (name: string) => {
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+    createXhQuota({ on: (event: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers[event] = fn; } } as never, {
+      piAgentRoot: root,
+      readCredential: (id) => (id === "anthropic" ? { type: "oauth" } : undefined),
+      fetchJson: async () => ({ status: 200, body: { five_hour: { utilization: 1, resets_at: "2026-12-20T15:00:00Z" } } }),
+      now: () => clock,
+    });
+    await handlers.session_start({}, { modelRegistry: { getProviderAuth: async () => { used.push(name); return { auth: { apiKey: SECRET } }; } } });
+    return () => handlers.session_shutdown({}, {});
+  };
+  const pass = async () => {
+    clock += TIMER_INTERVAL_MS;
+    t.mock.timers.tick(TIMER_INTERVAL_MS);
+    await waitXhQuotaIdle();
+  };
+  try {
+    const closeA = await open("a");
+    const closeB = await open("b");
+    await pass();
+    await pass();
+    assert.deepEqual(used, ["b", "b"], "两个会话，每个周期只查一次（启动那次与第一个周期合并）");
+    await closeB();
+    await pass();
+    assert.deepEqual(used, ["b", "b", "a"]);
+    await closeA();
+    fs.writeFileSync(snapshotPaths(root).request, "{}");
+    await pass();
+    await pass();
+    assert.equal(used.length, 3);
+  } finally {
+    resetXhQuotaScheduler();
+    t.mock.timers.reset();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("登录信息一时读不出来不当成退出登录；原来没有记录的服务也不凭空加一条", async () => {
+  const root = tmpRoot();
+  const file = snapshotPaths(root).snapshot;
+  try {
+    let clock = NOW;
+    let broken = false;
+    const d = deps({ creds: {}, fetchJson: async () => ({ status: 200, body: { five_hour: { utilization: 10, resets_at: "2026-12-20T15:00:00Z" } } }) });
+    d.now = () => clock;
+    d.readCredential = (id) => {
+      if (broken) throw new SyntaxError("half written");
+      return id === "anthropic" ? { type: "oauth" } : undefined;
+    };
+    const good = (await refreshSnapshot(file, d, 60_000)).providers.anthropic;
+    broken = true;
+    clock += 1_000;
+    assert.deepEqual((await refreshSnapshot(file, d, 60_000)).providers, { anthropic: good });
+    clock += 120_000;
+    const kept = (await refreshSnapshot(file, d, 60_000)).providers;
+    assert.deepEqual(Object.keys(kept), ["anthropic"]);
+    assert.equal((kept.anthropic as { stale?: { at: number } }).stale?.at, clock);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("手动刷新等着的时候，回合结束的触发不会把它降成“2 分钟内查过就跳过”", async (t) => {
+  resetXhQuotaScheduler();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const root = tmpRoot();
+  let calls = 0;
+  let clock = NOW;
+  const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+  try {
+    createXhQuota({ on: (event: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers[event] = fn; } } as never, {
+      piAgentRoot: root,
+      readCredential: (id) => (id === "anthropic" ? { type: "oauth" } : undefined),
+      fetchJson: async () => { calls++; return { status: 200, body: { five_hour: { utilization: 1, resets_at: "2026-12-20T15:00:00Z" } } }; },
+      now: () => clock,
+    });
+    const ctx = { modelRegistry: { getProviderAuth: async () => ({ auth: { apiKey: SECRET } }) } };
+    await handlers.session_start({}, ctx);
+    t.mock.timers.tick(60_000);
+    await waitXhQuotaIdle();
+    const before = calls;
+    assert.ok(before > 0);
+    fs.writeFileSync(snapshotPaths(root).request, "{}");
+    const scheduler = (globalThis as unknown as Record<symbol, { delayTimer: unknown }>)[Symbol.for("x-harness.xh-quota.scheduler")];
+    for (let i = 0; i < 2000 && scheduler.delayTimer === null; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.notEqual(scheduler.delayTimer, null, "刷新请求已被监视到");
+    clock += 60_000;
+    await handlers.agent_end({}, ctx);
+    t.mock.timers.tick(60_000);
+    await waitXhQuotaIdle();
+    assert.equal(calls, before + 1);
+  } finally {
+    await handlers.session_shutdown?.({}, {});
+    resetXhQuotaScheduler();
+    t.mock.timers.reset();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

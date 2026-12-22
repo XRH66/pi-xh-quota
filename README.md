@@ -12,6 +12,7 @@
 - 凭据一律经 Pi 取：请求时凭据用 `ctx.modelRegistry.getProviderAuth()`，令牌过期由 Pi 自己带锁刷新；本扩展从不刷新令牌，也不写 `auth.json`。
 - 只在用订阅账号登录时才查；按量付费的 Key 查不到套餐用量时不记录。
 - 结果写到 `~/.pi/agent/xh-quota/usage.json`，只含百分比、重置时间、套餐名和中文错误原因，不含任何密钥或接口原文。
+- 查询临时失败（限流、断网等）时保留上次查到的用量，`fetchedAt` 仍是那次的时间，另记 `stale`（失败时刻和原因）；登录失效、订阅停用等仍记为错误。
 - 查询时机：会话启动后、每轮回复结束后（同一服务 2 分钟内不重查）、每 10 分钟；`xh-quota/refresh-request.json` 被改写时立即重查。
 
 ## 安装
@@ -19,6 +20,8 @@
 ```bash
 pi install git:github.com/XRH66/pi-xh-quota
 ```
+
+更新：`pi update git:github.com/XRH66/pi-xh-quota`。改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 需要 Pi（`@earendil-works/pi-coding-agent`）1.10 或更高版本。在 Windows 11 x64 上开发与测试。
 
