@@ -1,10 +1,10 @@
 # pi-xh-quota
 
-> 查询订阅账号用量（5 小时 / 每周 / 每月），写成快照文件供 X Harness 显示。
+> 查询订阅账号用量（5 小时 / 每周 / 每月），写成快照文件供 Oxherd 显示。
 >
 > Subscription usage (5h / weekly / monthly) for Claude, ChatGPT, Copilot, Google AI Ultra, Kimi and GLM, written to a JSON snapshot.
 
-本扩展是 X Harness 桌面应用（基于 Pi 的 Windows 桌面端）的一部分：它把结果写成文件，由 X Harness 的网关读取并在界面上显示。单独安装也能运行，但只会生成文件，终端里没有可见效果。
+本扩展是 Oxherd 桌面应用（基于 Pi 的 Windows 桌面端）的一部分：它把结果写成文件，由 Oxherd 的网关读取并在界面上显示。单独安装也能运行，但只会生成文件，终端里没有可见效果。
 
 ## 功能
 
