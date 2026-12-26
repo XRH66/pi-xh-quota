@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { PROVIDERS, rec, usageErrorInfo, type ProviderResult, type ProviderSpec, type RequestAuth, type StoredCredentialInfo } from "./providers.ts";
+import { PROVIDERS, discoverExtraProviders, rec, usageErrorInfo, type ProviderResult, type ProviderSpec, type RequestAuth, type StoredCredentialInfo } from "./providers.ts";
 
 export const SNAPSHOT_DIR = "xh-quota";
 export const SNAPSHOT_FILE = "usage.json";
@@ -61,11 +61,12 @@ export function readSnapshot(file: string): UsageSnapshot {
 }
 
 let tmpCounter = 0;
-export function writeSnapshotAtomic(file: string, snapshot: UsageSnapshot): boolean {
+export function writeSnapshotAtomic(file: string, snapshot: UsageSnapshot, extraProviderIds: string[] = []): boolean {
   const tmp = file + "." + process.pid + "." + ++tmpCounter + ".tmp";
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+    const document = extraProviderIds.length > 0 ? { ...snapshot, extraApiKeyProviders: extraProviderIds } : snapshot;
+    fs.writeFileSync(tmp, JSON.stringify(document, null, 2) + "\n", "utf8");
     fs.renameSync(tmp, file);
     return true;
   } catch {
@@ -77,6 +78,38 @@ export function writeSnapshotAtomic(file: string, snapshot: UsageSnapshot): bool
     return false;
   }
 }
+
+/** 上一次写快照时记录过的额外账号 ID（用于账号从 models.json 删掉后清理旧条目）。 */
+function readTrackedExtraProviderIds(file: string): string[] {
+  try {
+    let text = fs.readFileSync(file, "utf8");
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const ids = rec(JSON.parse(text))?.extraApiKeyProviders;
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** models.json 里这个服务是否配置了非空 apiKey（可以是 $ENV_VAR 模板）。 */
+function hasConfiguredApiKey(modelsPath: string, providerId: string): boolean {
+  let text: string;
+  try {
+    text = fs.readFileSync(modelsPath, "utf8");
+  } catch {
+    return false;
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  try {
+    const providers = rec(rec(JSON.parse(text))?.providers);
+    const entry = rec(providers?.[providerId]);
+    return typeof entry?.apiKey === "string" && entry.apiKey.trim() !== "";
+  } catch {
+    return false;
+  }
+}
+
+const BUILT_IN_PROVIDER_IDS = new Set(PROVIDERS.map((p) => p.id));
 
 /**
  * 读 Pi 存的凭据里本扩展要用的三个字段：type、refresh（Copilot 的 GitHub 原始令牌）、accountId。
@@ -188,8 +221,13 @@ export async function refreshSnapshot(file: string, deps: CollectDeps, minAgeMs:
   );
   // 写之前再读一次，尽量不覆盖别的进程刚写进来的服务。
   const latest = readSnapshot(file);
+  const trackedExtraIds = new Set(readTrackedExtraProviderIds(file));
+  const specIds = new Set(specs.map((s) => s.id));
   const providers: Record<string, ProviderResult> = {};
-  for (const [id, value] of Object.entries(latest.providers)) if (!specs.some((s) => s.id === id)) providers[id] = value;
+  for (const [id, value] of Object.entries(latest.providers)) {
+    if (specIds.has(id) || trackedExtraIds.has(id)) continue;
+    providers[id] = value;
+  }
   for (const [id, result] of results) {
     if (result === null) continue;
     const last = latest.providers[id];
@@ -198,7 +236,8 @@ export async function refreshSnapshot(file: string, deps: CollectDeps, minAgeMs:
     providers[id] = result.ok === false && result.blocked !== true && last?.ok === true ? { ...last, stale: { at: result.fetchedAt, error: result.error } } : result;
   }
   const next: UsageSnapshot = { version: 1, updatedAt: deps.now(), providers };
-  writeSnapshotAtomic(file, next);
+  const extraProviderIds = specs.filter((spec) => !BUILT_IN_PROVIDER_IDS.has(spec.id)).map((spec) => spec.id);
+  writeSnapshotAtomic(file, next, extraProviderIds);
   return next;
 }
 
@@ -265,6 +304,7 @@ export interface QuotaExtensionDeps {
   fetchJson?: CollectDeps["fetchJson"];
   readCredential?: CollectDeps["readCredential"];
   now?: () => number;
+  providers?: ProviderSpec[];
 }
 
 export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): void {
@@ -273,13 +313,16 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
   const paths = snapshotPaths(piAgentRoot);
   const now = deps.now ?? Date.now;
   const authPath = path.join(piAgentRoot, "auth.json");
+  const modelsPath = path.join(piAgentRoot, "models.json");
 
   const g = globalThis as unknown as Record<symbol, Scheduler | undefined>;
   const state: Scheduler = (g[SCHEDULER_KEY] ??= { registries: new Map(), running: null, pendingMinAge: null, delayTimer: null, delayMinAge: 0, interval: null, watcher: null, lastRequestMtime: 0 });
 
   async function readCredential(providerId: string): Promise<StoredCredentialInfo | undefined> {
     if (deps.readCredential) return deps.readCredential(providerId);
-    return readStoredCredentialInfo(authPath, providerId);
+    const stored = readStoredCredentialInfo(authPath, providerId);
+    if (stored !== undefined) return stored;
+    return hasConfiguredApiKey(modelsPath, providerId) ? { type: "api_key" } : undefined;
   }
 
   const session = {};
@@ -300,6 +343,7 @@ export function createXhQuota(pi: ExtensionAPI, deps: QuotaExtensionDeps = {}): 
       getRequestAuth: async (providerId) => toRequestAuth(await registry.getProviderAuth(providerId)),
       fetchJson: deps.fetchJson ?? defaultFetchJson,
       now,
+      providers: deps.providers ?? [...PROVIDERS, ...discoverExtraProviders(modelsPath)],
     };
     state.running = refreshSnapshot(paths.snapshot, collectDeps, minAgeMs)
       .catch((err: unknown) => console.warn("[xh-quota] 用量快照没写成：" + (err instanceof Error ? err.message : String(err))))

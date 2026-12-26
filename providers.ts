@@ -6,6 +6,8 @@
 //   - patrick-lindemann/pi-extensions packages/usage：Copilot、Google AI Ultra 的地址与字段。
 // 所有查询只发往下面写死的官方地址；密钥只出现在请求头里，不进任何结果、日志或错误文字。
 
+import * as fs from "node:fs";
+
 /** 一档用量。id 为 rolling / weekly / monthly 时界面用默认名称，其他 id 必须带 label。 */
 export interface UsageWindow {
   id: string;
@@ -399,6 +401,78 @@ export const PROVIDERS: ProviderSpec[] = [
     parse: (body) => parseZaiUsage(body),
   },
 ];
+
+/** 一个 models.json 服务条目声明的地址（顶层 baseUrl 与 models[].baseUrl，小写）。 */
+function baseUrlsOf(modelEntry: unknown): string[] {
+  const entry = rec(modelEntry);
+  if (!entry) return [];
+  const urls: string[] = [];
+  if (typeof entry.baseUrl === "string" && entry.baseUrl.trim() !== "") urls.push(entry.baseUrl.trim().toLowerCase());
+  if (Array.isArray(entry.models)) {
+    for (const model of entry.models) {
+      const m = rec(model);
+      if (m && typeof m.baseUrl === "string" && m.baseUrl.trim() !== "") urls.push(m.baseUrl.trim().toLowerCase());
+    }
+  }
+  return urls;
+}
+
+/**
+ * 按地址识别 models.json 里额外配置的按量 API Key 订阅账号（Kimi Code / GLM）。
+ * 已在 PROVIDERS 里的内置 ID 返回 null。
+ */
+export function matchExtraApiKeySpec(providerId: string, modelEntry: unknown): ProviderSpec | null {
+  if (PROVIDERS.some((p) => p.id === providerId)) return null;
+  const entry = rec(modelEntry);
+  if (!entry) return null;
+  const modelName = typeof entry.name === "string" ? entry.name.trim() : "";
+  for (const raw of baseUrlsOf(entry)) {
+    let host = "";
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (host === "api.kimi.com") {
+      const base = PROVIDERS.find((p) => p.id === "kimi-coding");
+      return base ? { ...base, id: providerId, name: modelName || providerId, oauthOnly: false } : null;
+    }
+    if (host === "api.z.ai") {
+      const base = PROVIDERS.find((p) => p.id === "zai");
+      return base ? { ...base, id: providerId } : null;
+    }
+    if (host === "open.bigmodel.cn") {
+      const base = PROVIDERS.find((p) => p.id === "zai-coding-cn");
+      return base ? { ...base, id: providerId } : null;
+    }
+  }
+  return null;
+}
+
+/** 从 models.json 发现额外账号：去 BOM；文件缺失或 JSON 损坏返回 []，不抛错。 */
+export function discoverExtraProviders(modelsPath: string): ProviderSpec[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(modelsPath, "utf8");
+  } catch {
+    return [];
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const providers = rec(rec(parsed)?.providers);
+  if (!providers) return [];
+  const out: ProviderSpec[] = [];
+  for (const [id, entry] of Object.entries(providers)) {
+    const spec = matchExtraApiKeySpec(id, entry);
+    if (spec !== null) out.push(spec);
+  }
+  return out;
+}
 
 /** 查询失败时给用户看的原因（不含任何密钥内容）。401 / 403 记为“停用”类问题。 */
 export function usageErrorInfo(status: number | null, name: string): { error: string; blocked: boolean } {

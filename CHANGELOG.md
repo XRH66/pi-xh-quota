@@ -1,5 +1,10 @@
 # 更新记录
 
+## 未发布
+
+- 支持 Kimi Code / GLM 多账号：按 `models.json` 里 provider 的地址（`api.kimi.com`、`api.z.ai`、`open.bigmodel.cn`）自动发现额外账号，各自查询并写入独立用量快照；账号从配置里删掉后从快照移除。
+- 额外账号的密钥写在 `models.json` 的 `apiKey`（如 `$ENV_VAR`）时，也会经 Pi 的 `getProviderAuth()` 取用。
+
 ## [1.1.1] - 2026-12-23
 
 - 说明里的产品名 X Harness 改为 Oxherd，功能没有变化。

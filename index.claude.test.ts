@@ -18,6 +18,10 @@ import {
   CODEX_USAGE_URL,
   COPILOT_USAGE_URL,
   KIMI_USAGE_URL,
+  ZAI_USAGE_URL,
+  BIGMODEL_USAGE_URL,
+  discoverExtraProviders,
+  matchExtraApiKeySpec,
   usageErrorInfo,
   type StoredCredentialInfo,
 } from "./providers.ts";
@@ -494,6 +498,174 @@ test("手动刷新等着的时候，回合结束的触发不会把它降成“2 
     assert.equal(calls, before + 1);
   } finally {
     await handlers.session_shutdown?.({}, {});
+    resetXhQuotaScheduler();
+    t.mock.timers.reset();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("额外账号：按地址识别 Kimi / GLM 多号，内置 ID 与未知地址跳过；BOM / 缺失 / 损坏不崩", () => {
+  for (const id of PROVIDERS.map((p) => p.id)) assert.equal(matchExtraApiKeySpec(id, { baseUrl: "https://api.kimi.com" }), null, id);
+
+  const kimi = matchExtraApiKeySpec("kimi-coding-2", { name: " Kimi 小号 ", baseUrl: "https://API.KIMI.COM/coding/v1" });
+  assert.equal(kimi?.id, "kimi-coding-2");
+  assert.equal(kimi?.name, "Kimi 小号");
+  assert.equal(kimi?.oauthOnly, false);
+  assert.equal(kimi?.tokenFrom, "request-auth");
+  assert.equal(kimi?.buildRequest("tok", undefined, undefined)?.url, KIMI_USAGE_URL);
+  assert.deepEqual(kimi?.parse({ usage: { limit: "10", used: "5" } }, NOW)?.windows.map((w) => w.id), ["weekly"]);
+  assert.equal(matchExtraApiKeySpec("kimi-coding-2", { baseUrl: "https://api.kimi.com" })?.name, "kimi-coding-2", "没起名用 ID");
+
+  const zai = matchExtraApiKeySpec("zai-2", { models: [{ id: "glm-5", baseUrl: "https://api.z.ai/api/paas/v4" }] });
+  assert.equal(zai?.id, "zai-2");
+  assert.equal(zai?.name, "GLM（Z.AI）");
+  assert.equal(zai?.buildRequest("tok", undefined, undefined)?.url, ZAI_USAGE_URL);
+  const bigmodel = matchExtraApiKeySpec("zai-coding-cn-2", { baseUrl: "https://open.bigmodel.cn/api/paas/v4" });
+  assert.equal(bigmodel?.id, "zai-coding-cn-2");
+  assert.equal(bigmodel?.name, "GLM（智谱）");
+  assert.equal(bigmodel?.buildRequest("tok", undefined, undefined)?.url, BIGMODEL_USAGE_URL);
+  assert.equal(matchExtraApiKeySpec("other", { baseUrl: "https://api.example.com" }), null);
+  assert.equal(matchExtraApiKeySpec("other", { baseUrl: "not a url" }), null);
+  assert.equal(matchExtraApiKeySpec("other", null), null);
+
+  const root = tmpRoot();
+  const modelsPath = path.join(root, "models.json");
+  try {
+    assert.deepEqual(discoverExtraProviders(modelsPath), [], "缺失文件返回空");
+    fs.writeFileSync(modelsPath, "\uFEFF" + JSON.stringify({
+      providers: {
+        "kimi-coding": { baseUrl: "https://api.kimi.com/coding/v1" },
+        "kimi-coding-2": { name: "Kimi 小号", baseUrl: "https://api.kimi.com/coding/v1" },
+        "zai-2": { baseUrl: "https://api.z.ai/api/paas/v4" },
+        "zai-coding-cn-2": { models: [{ id: "glm-5", baseUrl: "https://open.bigmodel.cn/api/paas/v4" }] },
+        other: { baseUrl: "https://api.example.com" },
+      },
+    }));
+    assert.deepEqual(discoverExtraProviders(modelsPath).map((p) => [p.id, p.name]), [
+      ["kimi-coding-2", "Kimi 小号"],
+      ["zai-2", "GLM（Z.AI）"],
+      ["zai-coding-cn-2", "GLM（智谱）"],
+    ]);
+    fs.writeFileSync(modelsPath, "{坏");
+    assert.deepEqual(discoverExtraProviders(modelsPath), [], "损坏 JSON 不崩");
+    fs.writeFileSync(modelsPath, JSON.stringify({ providers: [] }));
+    assert.deepEqual(discoverExtraProviders(modelsPath), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("多号快照：Kimi / GLM 额外账号各自查询写入；删号后从快照清除，保留仍存在与不认识的条目", async () => {
+  const root = tmpRoot();
+  const file = snapshotPaths(root).snapshot;
+  const modelsPath = path.join(root, "models.json");
+  const writeModels = (providers: Record<string, unknown>) => fs.writeFileSync(modelsPath, "\uFEFF" + JSON.stringify({ providers }));
+  const kimiBody = { usage: { limit: "100", used: "25", resetTime: "2026-12-27T00:00:00Z" } };
+  const zaiBody = (percent: number) => ({ data: { level: "pro", limits: [{ type: "TOKENS_LIMIT", percentage: percent, nextResetTime: NOW + 3_600_000 }] } });
+  const creds: Record<string, StoredCredentialInfo> = {
+    "kimi-coding-2": { type: "api_key" },
+    "zai-2": { type: "api_key" },
+    "zai-coding-cn-2": { type: "api_key" },
+  };
+  const fetchJson = async (url: string) => {
+    if (url === KIMI_USAGE_URL) return { status: 200, body: kimiBody };
+    if (url === ZAI_USAGE_URL) return { status: 200, body: zaiBody(30) };
+    if (url === BIGMODEL_USAGE_URL) return { status: 200, body: zaiBody(60) };
+    throw new Error("unexpected url");
+  };
+  try {
+    writeModels({
+      "kimi-coding-2": { name: "Kimi 小号", baseUrl: "https://api.kimi.com/coding/v1" },
+      "zai-2": { baseUrl: "https://api.z.ai/api/paas/v4" },
+      "zai-coding-cn-2": { models: [{ id: "glm-5", baseUrl: "https://open.bigmodel.cn/api/paas/v4" }] },
+    });
+    const d1 = deps({ creds, fetchJson, providers: [...PROVIDERS, ...discoverExtraProviders(modelsPath)] });
+    const first = await refreshSnapshot(file, d1, 60_000);
+    assert.deepEqual(Object.keys(first.providers).sort(), ["kimi-coding-2", "zai-2", "zai-coding-cn-2"]);
+    assert.deepEqual(Object.fromEntries(d1.calls.map((c) => [c.url, c.headers.Authorization])), {
+      [KIMI_USAGE_URL]: "Bearer " + SECRET,
+      [ZAI_USAGE_URL]: SECRET,
+      [BIGMODEL_USAGE_URL]: SECRET,
+    });
+    assert.deepEqual(d1.authCalls.sort(), ["kimi-coding-2", "zai-2", "zai-coding-cn-2"]);
+    assert.equal(first.providers["zai-2"].ok && first.providers["zai-2"].windows[0].percent, 30);
+    assert.equal(first.providers["zai-coding-cn-2"].ok && first.providers["zai-coding-cn-2"].windows[0].percent, 60);
+    assert.equal(first.providers["kimi-coding-2"].ok && first.providers["kimi-coding-2"].windows[0].percent, 25);
+    assert.ok(!fs.readFileSync(file, "utf8").includes(SECRET));
+
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    raw.providers["future-thing"] = { ok: true, fetchedAt: NOW, windows: [] };
+    fs.writeFileSync(file, JSON.stringify(raw));
+
+    writeModels({
+      "zai-2": { baseUrl: "https://api.z.ai/api/paas/v4" },
+      "zai-coding-cn-2": { models: [{ id: "glm-5", baseUrl: "https://open.bigmodel.cn/api/paas/v4" }] },
+    });
+    const creds2: Record<string, StoredCredentialInfo> = { "zai-2": { type: "api_key" }, "zai-coding-cn-2": { type: "api_key" } };
+    const d2 = deps({ creds: creds2, fetchJson, providers: [...PROVIDERS, ...discoverExtraProviders(modelsPath)] });
+    const second = await refreshSnapshot(file, d2, 60_000);
+    assert.equal(second.providers["kimi-coding-2"], undefined, "删掉的号从快照清除");
+    assert.ok(second.providers["zai-2"]);
+    assert.ok(second.providers["zai-coding-cn-2"]);
+    assert.ok(second.providers["future-thing"], "不认识的条目保留");
+
+    writeModels({});
+    const d3 = deps({ creds: {}, fetchJson, providers: [...PROVIDERS, ...discoverExtraProviders(modelsPath)] });
+    const third = await refreshSnapshot(file, d3, 60_000);
+    assert.deepEqual(Object.keys(third.providers), ["future-thing"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("接线：未显式传 providers 时动态发现额外账号；models.json 配了 apiKey 视为有凭据，删号后清掉", async (t) => {
+  resetXhQuotaScheduler();
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const root = tmpRoot();
+  const modelsPath = path.join(root, "models.json");
+  const authPath = path.join(root, "auth.json");
+  const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers[name] = fn; } };
+  const authCalls: string[] = [];
+  const calls: { url: string; headers: Record<string, string> }[] = [];
+  const registry = { getProviderAuth: async (id: string) => { authCalls.push(id); return { auth: { apiKey: SECRET } }; } };
+  try {
+    fs.writeFileSync(authPath, "{}");
+    fs.writeFileSync(modelsPath, "\uFEFF" + JSON.stringify({
+      providers: {
+        "kimi-coding-2": { name: "Kimi 小号", baseUrl: "https://api.kimi.com/coding/v1", apiKey: "$KIMI_SECOND_KEY" },
+        "zai-2": { baseUrl: "https://api.z.ai/api/paas/v4", apiKey: "sk-literal-$$key" },
+      },
+    }));
+    createXhQuota(pi as never, {
+      piAgentRoot: root,
+      fetchJson: async (url, headers) => {
+        calls.push({ url, headers });
+        return url === KIMI_USAGE_URL
+          ? { status: 200, body: { usage: { limit: "100", used: "25" } } }
+          : { status: 200, body: { data: { limits: [{ type: "TOKENS_LIMIT", percentage: 40, nextResetTime: NOW + 3_600_000 }] } } };
+      },
+      now: () => NOW,
+    });
+    await handlers.session_start({}, { modelRegistry: registry });
+    t.mock.timers.tick(START_DELAY_MS);
+    await waitXhQuotaIdle();
+    const first = readSnapshot(snapshotPaths(root).snapshot);
+    assert.deepEqual(Object.keys(first.providers).sort(), ["kimi-coding-2", "zai-2"]);
+    assert.deepEqual(authCalls.sort(), ["kimi-coding-2", "zai-2"]);
+    assert.deepEqual(Object.fromEntries(calls.map((c) => [c.url, c.headers.Authorization])), {
+      [KIMI_USAGE_URL]: "Bearer " + SECRET,
+      [ZAI_USAGE_URL]: SECRET,
+    });
+
+    fs.writeFileSync(modelsPath, JSON.stringify({ providers: { "zai-2": { baseUrl: "https://api.z.ai/api/paas/v4", apiKey: "$ZAI_SECOND_KEY" } } }));
+    await handlers.agent_end({}, { modelRegistry: registry });
+    t.mock.timers.tick(5_000);
+    await waitXhQuotaIdle();
+    const second = readSnapshot(snapshotPaths(root).snapshot);
+    assert.deepEqual(Object.keys(second.providers), ["zai-2"]);
+    assert.equal(second.providers["zai-2"]?.ok, true);
+  } finally {
     resetXhQuotaScheduler();
     t.mock.timers.reset();
     fs.rmSync(root, { recursive: true, force: true });

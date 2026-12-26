@@ -9,6 +9,7 @@
 ## 功能
 
 - 支持：Claude Pro/Max、ChatGPT Plus/Pro（Codex 登录）、GitHub Copilot、Google AI Ultra、Kimi Code、GLM Coding Plan（Z.AI / 智谱）。
+- 多账号：除内置 ID 外，`models.json` 里另起的账号只要地址主机是 `api.kimi.com`、`api.z.ai` 或 `open.bigmodel.cn`，会按地址识别并各自查询、分别写入快照（例如 `kimi-coding-2`、`zai-2`、`zai-coding-cn-2`）；账号从配置里删掉后自动从快照移除。
 - 凭据一律经 Pi 取：请求时凭据用 `ctx.modelRegistry.getProviderAuth()`，令牌过期由 Pi 自己带锁刷新；本扩展从不刷新令牌，也不写 `auth.json`。
 - 只在用订阅账号登录时才查；按量付费的 Key 查不到套餐用量时不记录。
 - 结果写到 `~/.pi/agent/xh-quota/usage.json`，只含百分比、重置时间、套餐名和中文错误原因，不含任何密钥或接口原文。
